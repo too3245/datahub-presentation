@@ -1,0 +1,71 @@
+# DataHub Actions 커스텀 Dockerfile (Neo4j 제외)
+# 이 Dockerfile은 Neo4j 커넥터를 제외한 DataHub Actions 이미지를 빌드합니다.
+
+# Multi-stage build for offline wheel installation
+FROM python:3.11-slim AS builder
+
+# Build arguments
+ARG ACRYL_VERSION=1.3.0
+# IMPORTANT: neo4j는 의도적으로 제외되었습니다
+ARG ACRYL_EXTRAS="oracle,mysql,postgres,elasticsearch,kafka,mssql"
+
+# Install build dependencies
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        gcc \
+        g++ \
+        libpq-dev \
+        libsasl2-dev \
+        libssl-dev \
+        git && \
+    rm -rf /var/lib/apt/lists/*
+
+# Create wheels directory
+WORKDIR /wheels
+
+# Build wheels for offline installation
+RUN pip wheel --no-cache-dir \
+    "acryl-datahub[${ACRYL_EXTRAS}]==${ACRYL_VERSION}" \
+    -w /wheels
+
+# ============================================
+# Runtime stage
+# ============================================
+FROM acryldata/datahub-ingestion-base:v${ACRYL_VERSION:-1.3.0}
+
+# Copy wheels from builder
+COPY --from=builder /wheels /wheels
+
+# Set UV environment variables for offline installation
+ENV UV_NO_CACHE=1 \
+    UV_OFFLINE=1 \
+    UV_FIND_LINKS=/wheels
+
+# Install from pre-built wheels
+ARG ACRYL_VERSION=1.3.0
+ARG ACRYL_EXTRAS="oracle,mysql,postgres,elasticsearch,kafka,mssql"
+
+RUN pip install --no-index --find-links=/wheels \
+    "acryl-datahub[${ACRYL_EXTRAS}]==${ACRYL_VERSION}" && \
+    rm -rf /wheels
+
+# Verify Neo4j is NOT installed
+RUN python -c "import sys; \
+    try: \
+        import neo4j; \
+        print('ERROR: neo4j package found!'); \
+        sys.exit(1); \
+    except ImportError: \
+        print('SUCCESS: neo4j package not found (as expected)');"
+
+# Set working directory
+WORKDIR /datahub-ingestion
+
+# Default command
+CMD ["datahub", "--help"]
+
+# Labels
+LABEL maintainer="DataHub Team"
+LABEL description="DataHub Actions image without Neo4j connector"
+LABEL version="${ACRYL_VERSION}"
+LABEL excluded_extras="neo4j"

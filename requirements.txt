@@ -1,0 +1,44 @@
+# DataHub Python Client Requirements (Neo4j 제외)
+# 이 파일은 독립 실행형 Python 환경에서 DataHub CLI를 사용할 때 필요합니다.
+
+# DataHub Core
+acryl-datahub==1.3.0
+
+# 선택적 extras (neo4j 제외)
+# 필요한 커넥터만 주석 해제하여 설치하세요:
+
+# MySQL 커넥터
+# acryl-datahub[mysql]==1.3.0
+
+# PostgreSQL 커넥터
+# acryl-datahub[postgres]==1.3.0
+
+# Oracle 커넥터
+# acryl-datahub[oracle]==1.3.0
+
+# Elasticsearch 커넥터
+# acryl-datahub[elasticsearch]==1.3.0
+
+# Kafka 커넥터
+# acryl-datahub[kafka]==1.3.0
+
+# Microsoft SQL Server 커넥터
+# acryl-datahub[mssql]==1.3.0
+
+# S3 커넥터
+# acryl-datahub[s3]==1.3.0
+
+# BigQuery 커넥터
+# acryl-datahub[bigquery]==1.3.0
+
+# Snowflake 커넥터
+# acryl-datahub[snowflake]==1.3.0
+
+# Redshift 커넥터
+# acryl-datahub[redshift]==1.3.0
+
+# 모든 커넥터 (neo4j 제외)
+# acryl-datahub[mysql,postgres,oracle,elasticsearch,kafka,mssql,s3,bigquery,snowflake,redshift]==1.3.0
+
+# 참고: neo4j 커넥터는 의도적으로 제외되었습니다.
+# Neo4j 지원이 필요한 경우: acryl-datahub[neo4j]==1.3.0

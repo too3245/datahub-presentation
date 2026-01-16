@@ -1,0 +1,317 @@
+# DataHub Starter Project (Neo4j 제외)
+# Compose Spec - 버전 키 생략하여 depends_on 조건/health 기반 제어 사용
+
+services:
+  # ========================================
+  # Phase 1: Infrastructure Services
+  # ========================================
+
+  # MySQL - 메타데이터 저장소
+  mysql:
+    image: mysql:8.0-debian
+    container_name: datahub-mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_bin
+      - --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_DATABASE: datahub
+      MYSQL_USER: datahub
+      MYSQL_PASSWORD: datahub
+      MYSQL_ROOT_PASSWORD: datahub
+      MYSQL_ROOT_HOST: "%"
+    volumes:
+      - ./mysqldata:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h mysql -u $$MYSQL_USER --password=$$MYSQL_PASSWORD"]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  # Elasticsearch - 검색 및 그래프 인덱싱
+  # 참고: DataHub는 Neo4j가 아닌 Elasticsearch를 그래프 저장소로 사용합니다
+  elasticsearch:
+    image: elasticsearch:7.17.13
+    container_name: datahub-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    volumes:
+      - ./esdata:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS --fail http://elasticsearch:9200/_cluster/health?wait_for_status=yellow&timeout=0s"]
+      interval: 5s
+      timeout: 15s
+      retries: 20
+      start_period: 60s
+
+  # Zookeeper - Kafka 코디네이션 서비스
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: datahub-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    restart: unless-stopped
+
+  # Kafka Broker - 메시지 스트리밍
+  broker:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: datahub-broker
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "9092:9092"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z broker 9092"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ========================================
+  # Phase 2: Setup Jobs (1회 실행)
+  # ========================================
+
+  # MySQL Setup - 데이터베이스 스키마 및 계정 생성
+  mysql-setup:
+    image: acryldata/datahub-mysql-setup:v1.3.0
+    container_name: datahub-mysql-setup
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DATAHUB_DB_NAME: datahub
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_USERNAME: datahub
+      MYSQL_PASSWORD: datahub
+      MYSQL_ROOT_PASSWORD: datahub
+      CDC_MCL_PROCESSING_ENABLED: "false"
+      CDC_USER: datahub_cdc
+      CDC_PASSWORD: datahub_cdc
+    restart: "no"
+    labels:
+      datahub_setup_job: "true"
+
+  # Elasticsearch Setup - 인덱스 생성 및 매핑
+  elasticsearch-setup:
+    image: acryldata/datahub-elasticsearch-setup:v1.3.0
+    container_name: datahub-elasticsearch-setup
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    command: ["/bin/sh", "-c", "/create-indices.sh"]
+    environment:
+      ELASTICSEARCH_HOST: elasticsearch
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_PROTOCOL: http
+      ELASTICSEARCH_USE_SSL: "false"
+    restart: "no"
+    labels:
+      datahub_setup_job: "true"
+
+  # DataHub System Update - 시스템 초기화 및 마이그레이션
+  # Kafka 토픽 사전 생성 및 Internal Schema Registry 설정
+  datahub-system-update:
+    image: acryldata/datahub-upgrade:v1.3.0
+    container_name: datahub-system-update
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mysql-setup:
+        condition: service_completed_successfully
+      elasticsearch:
+        condition: service_healthy
+      elasticsearch-setup:
+        condition: service_completed_successfully
+      broker:
+        condition: service_healthy
+    command: ["-u", "SystemUpdate"]
+    environment:
+      # MySQL 연결 (루트 권한으로 마이그레이션)
+      EBEAN_DATASOURCE_USERNAME: "root"
+      EBEAN_DATASOURCE_PASSWORD: "datahub"
+      EBEAN_DATASOURCE_HOST: "mysql:3306"
+      EBEAN_DATASOURCE_URL: "jdbc:mysql://mysql:3306/datahub?verifyServerCertificate=false&useSSL=false&useUnicode=yes&characterEncoding=UTF-8&allowPublicKeyRetrieval=true"
+      EBEAN_DATASOURCE_DRIVER: "com.mysql.jdbc.Driver"
+
+      # Kafka 및 Internal Schema Registry
+      KAFKA_BOOTSTRAP_SERVER: "broker:29092"
+      SCHEMA_REGISTRY_TYPE: "INTERNAL"
+      USE_CONFLUENT_SCHEMA_REGISTRY: "false"
+      KAFKA_SCHEMAREGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      SCHEMA_REGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      SCHEMA_REGISTRY_SYSTEM_UPDATE: "true"
+
+      # Elasticsearch 설정
+      ELASTICSEARCH_HOST: "elasticsearch"
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_PROTOCOL: "http"
+      ELASTICSEARCH_USE_SSL: "false"
+      ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX: "true"
+      GRAPH_SERVICE_IMPL: "elasticsearch"
+
+      # 토픽 및 SQL 셋업
+      DATAHUB_PRECREATE_TOPICS: "true"
+      DATAHUB_SQL_SETUP_ENABLED: "true"
+
+      ENTITY_REGISTRY_CONFIG_PATH: "/datahub/datahub-gms/resources/entity-registry.yml"
+    volumes:
+      - ./datahub-plugins:/etc/datahub/plugins
+    restart: "no"
+    labels:
+      datahub_setup_job: "true"
+
+  # ========================================
+  # Phase 3: Core Application Services
+  # ========================================
+
+  # DataHub GMS - GraphQL Metadata Service (백엔드 API)
+  datahub-gms:
+    image: acryldata/datahub-gms:v1.3.0
+    container_name: datahub-gms
+    depends_on:
+      datahub-system-update:
+        condition: service_completed_successfully
+    environment:
+      DATAHUB_SERVER_TYPE: "quickstart"
+      DATAHUB_TELEMETRY_ENABLED: "false"
+      METADATA_SERVICE_AUTH_ENABLED: "true"
+
+      # MySQL 연결
+      EBEAN_DATASOURCE_USERNAME: "datahub"
+      EBEAN_DATASOURCE_PASSWORD: "datahub"
+      EBEAN_DATASOURCE_HOST: "mysql:3306"
+      EBEAN_DATASOURCE_URL: "jdbc:mysql://mysql:3306/datahub?verifyServerCertificate=false&useSSL=false&useUnicode=yes&characterEncoding=UTF-8&allowPublicKeyRetrieval=true"
+      EBEAN_DATASOURCE_DRIVER: "com.mysql.jdbc.Driver"
+
+      # Kafka 및 Internal Schema Registry
+      KAFKA_BOOTSTRAP_SERVER: "broker:29092"
+      SCHEMA_REGISTRY_TYPE: "INTERNAL"
+      USE_CONFLUENT_SCHEMA_REGISTRY: "false"
+      KAFKA_SCHEMAREGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      SCHEMA_REGISTRY_HOST: "datahub-gms"
+      SCHEMA_REGISTRY_PORT: "8080"
+      SCHEMA_REGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+
+      # Elasticsearch 설정
+      ELASTICSEARCH_HOST: "elasticsearch"
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_PROTOCOL: "http"
+      ELASTICSEARCH_USE_SSL: "false"
+      GRAPH_SERVICE_IMPL: "elasticsearch"
+      ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX: "true"
+
+      # 기타 설정
+      ENTITY_REGISTRY_CONFIG_PATH: "/datahub/datahub-gms/resources/entity-registry.yml"
+      MAE_CONSUMER_ENABLED: "true"
+      MCE_CONSUMER_ENABLED: "true"
+      PE_CONSUMER_ENABLED: "true"
+      UI_INGESTION_ENABLED: "true"
+      UI_INGESTION_DEFAULT_CLI_VERSION: "1.3.0"
+      JAVA_OPTS: "-Xms1g -Xmx1g"
+    ports:
+      - "6379:8080"
+    restart: unless-stopped
+    volumes:
+      - ./datahub-plugins:/etc/datahub/plugins
+      - ./datahub-search:/etc/datahub/search
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS --fail http://datahub-gms:8080/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+
+  # DataHub Frontend - React 기반 웹 UI
+  datahub-frontend-react:
+    image: acryldata/datahub-frontend-react:v1.3.0
+    container_name: datahub-frontend-react
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+    environment:
+      DATAHUB_GMS_HOST: "datahub-gms"
+      DATAHUB_GMS_PORT: "8080"
+      DATAHUB_SECRET: "ChangeThisSecretInProduction!"
+      DATAHUB_APP_VERSION: "v1.3.0"
+      DATAHUB_PLAY_MEM_BUFFER_SIZE: "10MB"
+
+      KAFKA_BOOTSTRAP_SERVER: "broker:29092"
+      ELASTIC_CLIENT_HOST: "elasticsearch"
+      ELASTIC_CLIENT_PORT: "9200"
+      DATAHUB_TRACKING_TOPIC: "DataHubUsageEvent_v1"
+      THEME_V2_DEFAULT: "true"
+
+      JAVA_OPTS: "-Xms512m -Xmx512m -Dhttp.port=9002 -Dconfig.file=datahub-frontend/conf/application.conf -Djava.security.auth.login.config=datahub-frontend/conf/jaas.conf -Dlogback.configurationFile=datahub-frontend/conf/logback.xml -Dlogback.debug=false -Dpidfile.path=/dev/null"
+    ports:
+      - "6380:9002"
+    restart: unless-stopped
+    volumes:
+      - ./datahub-plugins:/etc/datahub/plugins
+
+  # ========================================
+  # Phase 4: Optional Services
+  # ========================================
+
+  # DataHub Actions - 관리형 수집 오케스트레이션 (선택사항)
+  # 참고: 이 서비스를 사용하려면 먼저 Dockerfile.actions를 사용하여 이미지를 빌드해야 합니다
+  # 명령: docker-compose build datahub-actions
+  datahub-actions:
+    build:
+      context: .
+      dockerfile: Dockerfile.actions
+    image: my-company/datahub-actions:v1.3.0
+    container_name: datahub-actions
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      DATAHUB_GMS_HOST: "datahub-gms"
+      DATAHUB_GMS_PORT: "8080"
+      DATAHUB_GMS_PROTOCOL: "http"
+
+      KAFKA_BOOTSTRAP_SERVER: "broker:29092"
+      KAFKA_PROPERTIES_SECURITY_PROTOCOL: "PLAINTEXT"
+
+      SCHEMA_REGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      ELASTICSEARCH_HOST: "elasticsearch"
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_PROTOCOL: "http"
+      ELASTICSEARCH_USE_SSL: "false"
+    volumes:
+      - ./actions-logs:/tmp/datahub/logs
+    restart: unless-stopped
+    profiles:
+      - actions  # 선택적 프로파일: docker-compose --profile actions up 으로 실행
+
+# 네트워크 설정
+networks:
+  default:
+    name: datahub_network
